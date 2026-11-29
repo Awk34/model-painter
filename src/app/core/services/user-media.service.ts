@@ -9,11 +9,14 @@ import { getFirebaseHandles } from './firebase.config';
 import { createIdbStoreClient } from '../utils/idb.util';
 import { deleteObject, getBlob, ref, uploadBytes } from 'firebase/storage';
 
+/** IndexedDB database and object store used to cache user photo blobs offline. */
 const MEDIA_DB_NAME = 'whc_user_media_v1';
 const MEDIA_DB_VERSION = 1;
 const STORE_PHOTO_BLOBS = 'photo_blobs';
+/** Hard upper bound for image dimensions, kept in sync with Firestore `isOptDim` (`<= 32768`). */
 const MAX_STORAGE_DIMENSION_PX = 32768;
 
+/** Result of client-side image validation and optional downscaling prior to storage. */
 export interface ValidatedImageInfo {
   blob: Blob;
   mimeType: AllowedImageMimeType;
@@ -22,20 +25,34 @@ export interface ValidatedImageInfo {
   wasDownscaled: boolean;
 }
 
+/**
+ * Manages client-side validation, downscaling, local IndexedDB caching, browser ObjectURL
+ * lifecycle, and Firebase Cloud Storage sync for user-uploaded photos.
+ */
 @Injectable({
   providedIn: 'root',
 })
 export class UserMediaService {
-  /** Reactive map of photoId -> active browser ObjectURL */
+  /** Reactive map of `photoId -> active browser ObjectURL` for rendered thumbnails and lightboxes. */
   readonly photoUrls = signal<Record<string, string>>({});
 
   private readonly idb = createIdbStoreClient(MEDIA_DB_NAME, MEDIA_DB_VERSION, [STORE_PHOTO_BLOBS]);
+  /** Photo IDs currently undergoing async hydration from IDB or Cloud Storage. */
   private readonly loadingIds = new Set<string>();
+  /**
+   * Negative cache mapping `photoId -> "${storagePath}|${uid}"` for failed hydration attempts.
+   * Keying by both storagePath and uid prevents infinite retry loops across change-detection
+   * cycles while automatically allowing a retry once the user signs in or a path is attached.
+   */
   private readonly failedAttemptKeys = new Map<string, string>();
+  /** Tombstone set preventing in-flight hydrations from resurrecting deleted photos. */
   private readonly deletedIds = new Set<string>();
+  /** Per-photo monotonic counter bumped on store/delete to invalidate stale async work. */
   private readonly photoGenerations = new Map<string, number>();
+  /** Global counter bumped on `clearAllLocalMedia()` to cancel all in-flight operations. */
   private mediaEpoch = 0;
 
+  // Protected Firebase accessors serve as seam methods so unit tests can stub storage/auth calls.
   protected getFbHandles() {
     return getFirebaseHandles();
   }
@@ -80,12 +97,17 @@ export class UserMediaService {
     });
   }
 
+  /** Increments and returns the generation token for a single photo ID. */
   private nextPhotoGeneration(photoId: string): number {
     const next = (this.photoGenerations.get(photoId) ?? 0) + 1;
     this.photoGenerations.set(photoId, next);
     return next;
   }
 
+  /**
+   * Checks whether an async store/hydration operation is still valid after an `await`.
+   * Returns `false` if the photo was deleted, replaced by a newer write, or all media was cleared.
+   */
   private isHydrationCurrent(photoId: string, startEpoch: number, startGen: number): boolean {
     return (
       !this.deletedIds.has(photoId) &&
@@ -95,11 +117,12 @@ export class UserMediaService {
   }
 
   /**
-   * Validates MIME type, magic-byte file signature, and image dimensions.
+   * Validates file size, declared MIME type, magic-byte file signature, and image dimensions.
    * If the image exceeds the 5 MB storage limit or max dimension threshold,
    * automatically downscales/compresses it client-side to fit within limits.
    */
   async validateImageFile(file: File): Promise<ValidatedImageInfo> {
+    // 1. Guard against empty files and oversized raw inputs before reading bytes into memory.
     if (!file || file.size <= 0) {
       throw new Error(`File "${file?.name || 'unknown'}" is empty.`);
     }
@@ -109,6 +132,8 @@ export class UserMediaService {
       );
     }
 
+    // 2. Verify declared MIME type and cross-check the first 12 header bytes against magic numbers
+    //    so renamed/spoofed files are rejected before decoding.
     const allowedTypes: readonly string[] = USER_LIMITS.ALLOWED_IMAGE_MIME_TYPES;
     if (!allowedTypes.includes(file.type)) {
       throw new Error(
@@ -125,6 +150,7 @@ export class UserMediaService {
       );
     }
 
+    // 3. Decode the image to inspect intrinsic dimensions and check storage limits.
     const loaded = await this.loadImageElement(file);
     const { width, height, img } = loaded;
 
@@ -146,6 +172,7 @@ export class UserMediaService {
       };
     }
 
+    // 4. Downscale and re-verify both dimensions and byte size against Firestore/Storage rules.
     const downscaled = await this.downscaleImageToLimit(img, width, height, detectedMime);
     if (
       Math.max(downscaled.width, downscaled.height) > USER_LIMITS.MAX_PHOTO_DIMENSION_PX ||
@@ -166,10 +193,13 @@ export class UserMediaService {
     };
   }
 
+  /** Inspects leading file-signature (magic) bytes to identify JPEG, PNG, or WebP payloads. */
   private detectMagicMime(b: Uint8Array): AllowedImageMimeType | null {
+    // JPEG: FF D8 FF
     if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
       return 'image/jpeg';
     }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A (\x89PNG\r\n\x1a\n)
     if (
       b.length >= 8 &&
       b[0] === 0x89 &&
@@ -183,6 +213,7 @@ export class UserMediaService {
     ) {
       return 'image/png';
     }
+    // WebP: RIFF....WEBP (bytes 0..3 = "RIFF", bytes 8..11 = "WEBP")
     if (
       b.length >= 12 &&
       b[0] === 0x52 &&
@@ -199,6 +230,10 @@ export class UserMediaService {
     return null;
   }
 
+  /**
+   * Decodes a blob via an off-DOM `HTMLImageElement` to obtain natural pixel dimensions.
+   * Always revokes the temporary ObjectURL in both load and error paths to avoid leaks.
+   */
   private loadImageElement(
     blob: Blob
   ): Promise<{ img: HTMLImageElement; width: number; height: number }> {
@@ -223,6 +258,10 @@ export class UserMediaService {
     });
   }
 
+  /**
+   * Iteratively downscales an oversized image across descending max-edge and quality steps
+   * until the encoded payload fits within `USER_LIMITS.MAX_PHOTO_FILE_SIZE_BYTES`.
+   */
   private async downscaleImageToLimit(
     img: HTMLImageElement,
     origWidth: number,
@@ -231,6 +270,7 @@ export class UserMediaService {
   ): Promise<{ blob: Blob; mimeType: AllowedImageMimeType; width: number; height: number }> {
     const maxDimCandidates = [USER_LIMITS.MAX_PHOTO_DIMENSION_PX, 2048, 1600, 1280, 960];
     const qualityCandidates = [0.86, 0.78, 0.68];
+    // Convert lossless PNGs to WebP when downscaling so the quality parameter actually reduces size.
     const targetMime: AllowedImageMimeType =
       sourceMime === 'image/png' ? 'image/webp' : sourceMime;
 
@@ -262,6 +302,7 @@ export class UserMediaService {
 
       for (const quality of qualityCandidates) {
         const encoded = await this.canvasToBlob(canvas, targetMime, quality);
+        // Re-check `encoded.type` because browsers without WebP encoding silently fall back to PNG.
         const actualMime: AllowedImageMimeType =
           encoded.type === 'image/webp' ||
           encoded.type === 'image/png' ||
@@ -290,6 +331,7 @@ export class UserMediaService {
     );
   }
 
+  /** Promise wrapper around `HTMLCanvasElement.toBlob`. */
   private canvasToBlob(
     canvas: HTMLCanvasElement,
     mimeType: AllowedImageMimeType,
@@ -310,6 +352,11 @@ export class UserMediaService {
     });
   }
 
+  /**
+   * Registers an ObjectURL in `photoUrls` for `photoId` (reusing any existing URL).
+   * Uses `Object.hasOwn` and `Object.defineProperty` to safely handle untrusted keys
+   * (such as `__proto__` or `constructor`) without prototype-chain collisions.
+   */
   private registerObjectUrl(photoId: string, blob: Blob): string {
     if (this.deletedIds.has(photoId)) {
       return '';
@@ -333,6 +380,11 @@ export class UserMediaService {
     return objUrl;
   }
 
+  /**
+   * Persists a photo blob to IndexedDB and registers its browser ObjectURL.
+   * If the photo is deleted or all local media is cleared while the IDB write is in flight,
+   * rolls back the newly written entry instead of resurrecting it.
+   */
   async storeLocalBlob(photoId: string, blob: Blob): Promise<string> {
     this.deletedIds.delete(photoId);
     this.failedAttemptKeys.delete(photoId);
@@ -347,6 +399,11 @@ export class UserMediaService {
     return this.registerObjectUrl(photoId, blob);
   }
 
+  /**
+   * Uploads a validated photo blob to Firebase Cloud Storage under a path matching `storage.rules`:
+   * `users/{uid}/{showcase|private_references}/{targetType}/{safeTargetId}/{safePhotoId}.{ext}`.
+   * Returns `undefined` on failure so callers can keep the photo in local IndexedDB offline.
+   */
   async uploadToCloudStorage(
     photo: UserUploadedPhoto,
     blob: Blob,
@@ -363,6 +420,7 @@ export class UserMediaService {
         : photo.mimeType === 'image/webp'
         ? 'webp'
         : 'jpg';
+    // Sanitize path segments to stay within `storage.rules` length and character constraints.
     const safeTargetId = photo.targetId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'item';
     const safePhotoId = photo.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110) || 'photo';
     const storagePath = `users/${uid}/${folder}/${photo.targetType}/${safeTargetId}/${safePhotoId}.${ext}`;
@@ -392,6 +450,14 @@ export class UserMediaService {
     return '/icons/ic_image_loading_placeholder.svg';
   }
 
+  /**
+   * Asynchronously hydrates a photo's ObjectURL:
+   * 1. Checks local IndexedDB first.
+   * 2. Falls back to Firebase Cloud Storage when signed in and `storagePath` is set,
+   *    backfilling IndexedDB on success.
+   * 3. Records failed attempts in `failedAttemptKeys` so templates don't loop infinitely.
+   * Re-checks `isHydrationCurrent()` after every `await` to prevent deleted-blob resurrection.
+   */
   hydratePhotoUrl(photo: UserUploadedPhoto): void {
     const uid = this.getCurrentUid() ?? '';
     const attemptKey = `${photo.storagePath ?? ''}|${uid}`;
@@ -410,6 +476,7 @@ export class UserMediaService {
     this.loadingIds.add(photo.id);
     void (async () => {
       try {
+        // Prefer local IndexedDB cache for instant offline rendering.
         const localBlob = await this.idb.get<Blob>(STORE_PHOTO_BLOBS, photo.id);
         if (!this.isHydrationCurrent(photo.id, startEpoch, startGen)) {
           return;
@@ -419,6 +486,8 @@ export class UserMediaService {
           this.registerObjectUrl(photo.id, localBlob);
           return;
         }
+
+        // Fall back to authenticated Cloud Storage download and backfill IDB.
         if (photo.storagePath && uid) {
           const remoteBlob = await this.fetchRemoteBlob(photo.storagePath);
           if (!this.isHydrationCurrent(photo.id, startEpoch, startGen)) {
@@ -428,6 +497,7 @@ export class UserMediaService {
             try {
               await this.idb.put(STORE_PHOTO_BLOBS, photo.id, remoteBlob);
             } catch (putErr) {
+              // Still render the fetched blob even if local IDB quota is exhausted.
               console.warn(`Could not cache photo ${photo.id} in IndexedDB:`, putErr);
             }
             if (!this.isHydrationCurrent(photo.id, startEpoch, startGen)) {
@@ -439,6 +509,8 @@ export class UserMediaService {
             return;
           }
         }
+
+        // Cache the miss for this (storagePath, uid) pair to avoid repeated IDB/network polls.
         if (this.isHydrationCurrent(photo.id, startEpoch, startGen)) {
           this.failedAttemptKeys.set(photo.id, attemptKey);
         }
@@ -454,7 +526,8 @@ export class UserMediaService {
   }
 
   /**
-   * Syncs any local-only blobs to Firebase Storage when a user signs in.
+   * Syncs any local-only blobs (those without a `storagePath`) to Firebase Storage
+   * when a user signs in, returning a map of `photoId -> uploaded storagePath`.
    */
   async syncPendingBlobsToCloud(
     photos: UserUploadedPhoto[],
@@ -477,7 +550,12 @@ export class UserMediaService {
     return uploadedPaths;
   }
 
+  /**
+   * Tombstones a photo, revokes its browser ObjectURL, removes its local IDB blob,
+   * and issues a best-effort Cloud Storage deletion if a `storagePath` exists.
+   */
   async deletePhotoAssets(photo: UserUploadedPhoto): Promise<void> {
+    // Tombstone + bump generation first so any in-flight hydration aborts instead of re-caching.
     this.deletedIds.add(photo.id);
     this.nextPhotoGeneration(photo.id);
     this.failedAttemptKeys.delete(photo.id);
@@ -502,6 +580,10 @@ export class UserMediaService {
     }
   }
 
+  /**
+   * Bumps `mediaEpoch` to invalidate all in-flight operations, revokes all active ObjectURLs,
+   * and wipes the local IndexedDB photo blob store (used on sign-out / local data reset).
+   */
   async clearAllLocalMedia(): Promise<void> {
     this.mediaEpoch++;
     this.failedAttemptKeys.clear();
