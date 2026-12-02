@@ -721,88 +721,110 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
     }
   });
 
+  interface FirebaseSyncSeams {
+    getFbHandles: () => unknown;
+    getUserDocRef: (db: unknown, uid: string) => unknown;
+    getProjectsColRef: (db: unknown, uid: string) => unknown;
+    getProjectDocRef: (db: unknown, uid: string, pid: string) => unknown;
+    subscribeAuthState: (auth: unknown, cb: (u: User | null) => void) => () => void;
+    fetchDocSnap: (ref: unknown) => Promise<{ exists: () => boolean; data: () => unknown }>;
+    fetchQuerySnap: (ref: unknown) => Promise<{ forEach: (cb: (d: unknown) => void) => void }>;
+    subscribeDocSnapshot: (
+      ref: unknown,
+      onNext: (snap: unknown) => void,
+      onError: (err: Error) => void
+    ) => () => void;
+    subscribeQuerySnapshot: (
+      ref: unknown,
+      onNext: (snap: unknown) => void,
+      onError: (err: Error) => void
+    ) => () => void;
+    createWriteBatch: (db: unknown) => {
+      set: () => void;
+      delete: () => void;
+      commit: () => Promise<void>;
+    };
+    sdkSignOut: (auth: unknown) => Promise<void>;
+    pendingProjectWrites: Map<string, number>;
+  }
+
+  function stubFirebaseSyncSeams(svc: UserStateService) {
+    const seams = svc as unknown as FirebaseSyncSeams;
+    const handles = { auth: {}, db: {}, storage: {} };
+    let authCb!: (user: User | null) => void;
+    let docOnNext!: (snap: unknown) => void;
+    let docOnError!: (err: Error) => void;
+    let projOnNext!: (snap: unknown) => void;
+    let projOnError!: (err: Error) => void;
+
+    spyOn(seams, 'getFbHandles').and.returnValue(handles);
+    spyOn(seams, 'getUserDocRef').and.callFake((_db, uid) => ({ path: `users/${uid}` }));
+    spyOn(seams, 'getProjectsColRef').and.callFake((_db, uid) => ({
+      path: `users/${uid}/projects`,
+    }));
+    spyOn(seams, 'getProjectDocRef').and.returnValue({ path: 'users/u/projects/p' });
+    const subscribeAuthSpy = spyOn(seams, 'subscribeAuthState').and.callFake((_auth, cb) => {
+      authCb = cb;
+      return () => {};
+    });
+    const fetchDocSpy = spyOn(seams, 'fetchDocSnap').and.resolveTo({
+      exists: () => false,
+      data: () => ({}),
+    });
+    spyOn(seams, 'fetchQuerySnap').and.resolveTo({ forEach: () => {} });
+    spyOn(seams, 'subscribeDocSnapshot').and.callFake((_ref, onNext, onError) => {
+      docOnNext = onNext;
+      docOnError = onError;
+      return () => {};
+    });
+    spyOn(seams, 'subscribeQuerySnapshot').and.callFake((_ref, onNext, onError) => {
+      projOnNext = onNext;
+      projOnError = onError;
+      return () => {};
+    });
+    spyOn(seams, 'createWriteBatch').and.returnValue({
+      set: () => {},
+      delete: () => {},
+      commit: () => Promise.resolve(),
+    });
+    const signOutSpy = spyOn(seams, 'sdkSignOut').and.resolveTo();
+
+    return {
+      seams,
+      subscribeAuthSpy,
+      fetchDocSpy,
+      signOutSpy,
+      emitAuth: (user: User | null) => authCb(user),
+      getDocHandlers: () => ({ onNext: docOnNext, onError: docOnError }),
+      getProjHandlers: () => ({ onNext: projOnNext, onError: projOnError }),
+    };
+  }
+
   it('handles initAuthListener unsubscribe, stale syncSignedInUser abort, onSnapshot errors/pending writes, and signOutCloud reset', async () => {
     service = setupService({
       schemaVersion: 2,
       inventoryPaintIds: ['owned-before-signout'],
     });
 
-    const svcPrivate = service as unknown as {
-      getFbHandles: () => unknown;
-      getUserDocRef: (db: unknown, uid: string) => unknown;
-      getProjectsColRef: (db: unknown, uid: string) => unknown;
-      getProjectDocRef: (db: unknown, uid: string, pid: string) => unknown;
-      subscribeAuthState: (auth: unknown, cb: (u: User | null) => void) => () => void;
-      fetchDocSnap: (ref: unknown) => Promise<{ exists: () => boolean; data: () => unknown }>;
-      fetchQuerySnap: (ref: unknown) => Promise<{ forEach: (cb: (d: unknown) => void) => void }>;
-      subscribeDocSnapshot: (
-        ref: unknown,
-        onNext: (snap: unknown) => void,
-        onError: (err: Error) => void
-      ) => () => void;
-      subscribeQuerySnapshot: (
-        ref: unknown,
-        onNext: (snap: unknown) => void,
-        onError: (err: Error) => void
-      ) => () => void;
-      createWriteBatch: (db: unknown) => {
-        set: () => void;
-        delete: () => void;
-        commit: () => Promise<void>;
-      };
-      sdkSignOut: (auth: unknown) => Promise<void>;
-      pendingProjectWrites: Map<string, number>;
-    };
-
+    const fb = stubFirebaseSyncSeams(service);
     const unsubAuth1 = jasmine.createSpy('unsubAuth1');
     const unsubAuth2 = jasmine.createSpy('unsubAuth2');
     let authCb!: (user: User | null) => void;
     let authSubCount = 0;
 
-    let docOnNext!: (snap: unknown) => void;
-    let docOnError!: (err: Error) => void;
-    let projOnNext!: (snap: unknown) => void;
-    let projOnError!: (err: Error) => void;
+    fb.subscribeAuthSpy.and.callFake((_auth, cb) => {
+      authCb = cb;
+      authSubCount++;
+      return authSubCount === 1 ? unsubAuth1 : unsubAuth2;
+    });
 
     let resolveGetDoc!: (val: { exists: () => boolean; data: () => unknown }) => void;
-    const fetchDocSpy = spyOn(svcPrivate, 'fetchDocSnap').and.callFake(
+    fb.fetchDocSpy.and.callFake(
       () =>
         new Promise((res) => {
           resolveGetDoc = res;
         })
     );
-    spyOn(svcPrivate, 'fetchQuerySnap').and.resolveTo({
-      forEach: () => {},
-    });
-    spyOn(svcPrivate, 'getFbHandles').and.returnValue({
-      auth: {},
-      db: {},
-      storage: {},
-    });
-    spyOn(svcPrivate, 'getUserDocRef').and.returnValue({ path: 'users/u' });
-    spyOn(svcPrivate, 'getProjectsColRef').and.returnValue({ path: 'users/u/projects' });
-    spyOn(svcPrivate, 'getProjectDocRef').and.returnValue({ path: 'users/u/projects/p' });
-    spyOn(svcPrivate, 'subscribeAuthState').and.callFake((_auth, cb) => {
-      authCb = cb;
-      authSubCount++;
-      return authSubCount === 1 ? unsubAuth1 : unsubAuth2;
-    });
-    spyOn(svcPrivate, 'subscribeDocSnapshot').and.callFake((_ref, onNext, onError) => {
-      docOnNext = onNext;
-      docOnError = onError;
-      return () => {};
-    });
-    spyOn(svcPrivate, 'subscribeQuerySnapshot').and.callFake((_ref, onNext, onError) => {
-      projOnNext = onNext;
-      projOnError = onError;
-      return () => {};
-    });
-    spyOn(svcPrivate, 'createWriteBatch').and.returnValue({
-      set: () => {},
-      delete: () => {},
-      commit: () => Promise.resolve(),
-    });
-    const signOutSpy = spyOn(svcPrivate, 'sdkSignOut').and.resolveTo();
 
     // 1. Re-calling initAuthListener invokes previous unsubscribeAuth
     service.initAuthListener();
@@ -823,7 +845,7 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
     expect(service.cloudSyncStatus()).toBe(CloudSyncStatus.LocalOnly);
 
     // 3. Complete sync for user-b and test projects onSnapshot pending write guard + error callbacks
-    fetchDocSpy.and.resolveTo({
+    fb.fetchDocSpy.and.resolveTo({
       exists: () => true,
       data: () => ({ inventoryPaintIds: ['user-b-paint'] }),
     });
@@ -833,25 +855,24 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
     expect(service.state().inventoryPaintIds).toContain('user-b-paint');
 
     const localProj = service.createProject('Local Pending Project')!;
-    svcPrivate.pendingProjectWrites.set(localProj.id, 1);
-    projOnNext({
+    fb.seams.pendingProjectWrites.set(localProj.id, 1);
+    fb.getProjHandlers().onNext({
       metadata: { hasPendingWrites: false },
       forEach: () => {},
     });
     expect(service.getProjectById(localProj.id)).toBeDefined();
-    svcPrivate.pendingProjectWrites.delete(localProj.id);
+    fb.seams.pendingProjectWrites.delete(localProj.id);
 
-    docOnError(new Error('listener failed'));
+    fb.getDocHandlers().onError(new Error('listener failed'));
     expect(service.cloudSyncStatus()).toBe(CloudSyncStatus.Error);
     service.cloudSyncStatus.set(CloudSyncStatus.Synced);
-    projOnError(new Error('projects listener failed'));
+    fb.getProjHandlers().onError(new Error('projects listener failed'));
     expect(service.cloudSyncStatus()).toBe(CloudSyncStatus.Error);
-    // Avoid unused warning on docOnNext
-    expect(typeof docOnNext).toBe('function');
+    expect(typeof fb.getDocHandlers().onNext).toBe('function');
 
     // 4. signOutCloud resets state(), localStorage, and calls clearAllLocalMedia()
     await service.signOutCloud();
-    expect(signOutSpy).toHaveBeenCalledTimes(1);
+    expect(fb.signOutSpy).toHaveBeenCalledTimes(1);
     expect(service.currentUser()).toBeNull();
     expect(service.cloudSyncStatus()).toBe(CloudSyncStatus.LocalOnly);
     expect(service.state().inventoryPaintIds).toEqual([]);
@@ -930,67 +951,19 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
   it('aborts stale signOutCloud post-await reset when concurrent onAuthStateChanged re-login occurs before sdkSignOut resolves', async () => {
     service = setupService();
 
-    const svcPrivate = service as unknown as {
-      getFbHandles: () => unknown;
-      getUserDocRef: (db: unknown, uid: string) => unknown;
-      getProjectsColRef: (db: unknown, uid: string) => unknown;
-      getProjectDocRef: (db: unknown, uid: string, pid: string) => unknown;
-      subscribeAuthState: (auth: unknown, cb: (u: User | null) => void) => () => void;
-      fetchDocSnap: (ref: unknown) => Promise<{ exists: () => boolean; data: () => unknown }>;
-      fetchQuerySnap: (ref: unknown) => Promise<{ forEach: (cb: (d: unknown) => void) => void }>;
-      subscribeDocSnapshot: (
-        ref: unknown,
-        onNext: (snap: unknown) => void,
-        onError: (err: Error) => void
-      ) => () => void;
-      subscribeQuerySnapshot: (
-        ref: unknown,
-        onNext: (snap: unknown) => void,
-        onError: (err: Error) => void
-      ) => () => void;
-      createWriteBatch: (db: unknown) => {
-        set: () => void;
-        delete: () => void;
-        commit: () => Promise<void>;
-      };
-      sdkSignOut: (auth: unknown) => Promise<void>;
-    };
-
-    let authCb!: (user: User | null) => void;
+    const fb = stubFirebaseSyncSeams(service);
     let resolveSignOut!: () => void;
 
-    spyOn(svcPrivate, 'getFbHandles').and.returnValue({ auth: {}, db: {}, storage: {} });
-    spyOn(svcPrivate, 'getUserDocRef').and.callFake((_db, uid) => ({ path: `users/${uid}` }));
-    spyOn(svcPrivate, 'getProjectsColRef').and.callFake((_db, uid) => ({
-      path: `users/${uid}/projects`,
-    }));
-    spyOn(svcPrivate, 'getProjectDocRef').and.returnValue({ path: 'users/u/projects/p' });
-    spyOn(svcPrivate, 'subscribeAuthState').and.callFake((_auth, cb) => {
-      authCb = cb;
-      return () => {};
-    });
-    spyOn(svcPrivate, 'fetchDocSnap').and.callFake(async (ref) => {
+    fb.fetchDocSpy.and.callFake(async (ref) => {
       const path = (ref as { path: string }).path;
-      if (path === 'users/uB') {
-        return {
-          exists: () => true,
-          data: () => ({ inventoryPaintIds: ['paint-user-b'] }),
-        };
-      }
       return {
         exists: () => true,
-        data: () => ({ inventoryPaintIds: ['paint-user-a'] }),
+        data: () => ({
+          inventoryPaintIds: [path === 'users/uB' ? 'paint-user-b' : 'paint-user-a'],
+        }),
       };
     });
-    spyOn(svcPrivate, 'fetchQuerySnap').and.resolveTo({ forEach: () => {} });
-    spyOn(svcPrivate, 'subscribeDocSnapshot').and.returnValue(() => {});
-    spyOn(svcPrivate, 'subscribeQuerySnapshot').and.returnValue(() => {});
-    spyOn(svcPrivate, 'createWriteBatch').and.returnValue({
-      set: () => {},
-      delete: () => {},
-      commit: () => Promise.resolve(),
-    });
-    spyOn(svcPrivate, 'sdkSignOut').and.callFake(
+    fb.signOutSpy.and.callFake(
       () =>
         new Promise<void>((res) => {
           resolveSignOut = res;
@@ -998,7 +971,7 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
     );
 
     service.initAuthListener();
-    authCb({ uid: 'uA' } as User);
+    fb.emitAuth({ uid: 'uA' } as User);
     await new Promise((r) => setTimeout(r, 0));
     expect(service.currentUser()?.uid).toBe('uA');
     expect(service.state().inventoryPaintIds).toEqual(['paint-user-a']);
@@ -1007,7 +980,7 @@ describe('UserStateService — M1 Data Integrity, Photo Quota & Auth/Sync Hotfix
     const signOutPromise = service.signOutCloud();
 
     // Concurrent re-login as uB before sdkSignOut resolves
-    authCb({ uid: 'uB' } as User);
+    fb.emitAuth({ uid: 'uB' } as User);
     await new Promise((r) => setTimeout(r, 0));
     expect(service.currentUser()?.uid).toBe('uB');
     expect(service.state().inventoryPaintIds).toEqual(['paint-user-b']);

@@ -580,35 +580,60 @@ export class UserStateService implements OnDestroy {
     return this.getCompletedStepIds(modelId).includes(stepId);
   }
 
-  toggleStepDone(modelId: string, stepId: string): void {
-    if (!modelId || !stepId || !isSafeRecordKey(modelId)) {
-      return;
+  /** Applies a toggle/add/remove step update; returns `null` when the bounded list is unchanged. */
+  private applyStepListChange(
+    existing: string[],
+    stepIds: string[],
+    mode: 'toggle' | 'add' | 'remove'
+  ): string[] | null {
+    const nextSet = new Set(existing);
+    for (const id of stepIds) {
+      if (mode === 'toggle') {
+        if (nextSet.has(id)) {
+          nextSet.delete(id);
+        } else {
+          nextSet.add(id);
+        }
+      } else if (mode === 'add') {
+        nextSet.add(id);
+      } else {
+        nextSet.delete(id);
+      }
     }
+    const nextList = Array.from(nextSet).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
+    const unchanged =
+      nextList.length === existing.length &&
+      nextList.every((id, idx) => id === existing[idx]);
+    return unchanged ? null : nextList;
+  }
+
+  private updateStandaloneModelSteps(
+    modelId: string,
+    stepIds: string[],
+    mode: 'toggle' | 'add' | 'remove'
+  ): void {
     this.commit((prev) => {
       const currentMap = prev.modelProgress ?? {};
       const existing = Object.hasOwn(currentMap, modelId) ? currentMap[modelId] : [];
-      const nextSet = new Set(existing);
-      if (nextSet.has(stepId)) {
-        nextSet.delete(stepId);
-      } else {
-        if (
-          existing.length === 0 &&
-          Object.keys(currentMap).length >= USER_LIMITS.MAX_MODEL_PROGRESS_KEYS
-        ) {
-          this.showToast(
-            `Model progress limit reached (${USER_LIMITS.MAX_MODEL_PROGRESS_KEYS} models max).`
-          );
-          return prev;
-        }
-        nextSet.add(stepId);
-      }
-      const nextList = Array.from(nextSet).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
+      const addingNewModelKey =
+        existing.length === 0 &&
+        (mode === 'add' || (mode === 'toggle' && !existing.includes(stepIds[0])));
+
       if (
-        nextList.length === existing.length &&
-        nextList.every((id, idx) => id === existing[idx])
+        addingNewModelKey &&
+        Object.keys(currentMap).length >= USER_LIMITS.MAX_MODEL_PROGRESS_KEYS
       ) {
+        this.showToast(
+          `Model progress limit reached (${USER_LIMITS.MAX_MODEL_PROGRESS_KEYS} models max).`
+        );
         return prev;
       }
+
+      const nextList = this.applyStepListChange(existing, stepIds, mode);
+      if (!nextList) {
+        return prev;
+      }
+
       const nextMap = { ...currentMap };
       if (nextList.length > 0) {
         nextMap[modelId] = nextList;
@@ -622,53 +647,19 @@ export class UserStateService implements OnDestroy {
     });
   }
 
+  toggleStepDone(modelId: string, stepId: string): void {
+    if (!modelId || !stepId || !isSafeRecordKey(modelId)) {
+      return;
+    }
+    this.updateStandaloneModelSteps(modelId, [stepId], 'toggle');
+  }
+
   setStepsDone(modelId: string, stepIds: string[], done: boolean): void {
     const validIds = stepIds.filter(Boolean);
     if (!modelId || !isSafeRecordKey(modelId) || validIds.length === 0) {
       return;
     }
-    this.commit((prev) => {
-      const currentMap = prev.modelProgress ?? {};
-      const existing = Object.hasOwn(currentMap, modelId) ? currentMap[modelId] : [];
-      if (
-        done &&
-        existing.length === 0 &&
-        Object.keys(currentMap).length >= USER_LIMITS.MAX_MODEL_PROGRESS_KEYS
-      ) {
-        this.showToast(
-          `Model progress limit reached (${USER_LIMITS.MAX_MODEL_PROGRESS_KEYS} models max).`
-        );
-        return prev;
-      }
-
-      const nextSet = new Set(existing);
-      for (const id of validIds) {
-        if (done) {
-          nextSet.add(id);
-        } else {
-          nextSet.delete(id);
-        }
-      }
-
-      const nextList = Array.from(nextSet).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
-      if (
-        nextList.length === existing.length &&
-        nextList.every((id, idx) => id === existing[idx])
-      ) {
-        return prev;
-      }
-      const nextMap = { ...currentMap };
-      if (nextList.length > 0) {
-        nextMap[modelId] = nextList;
-      } else {
-        delete nextMap[modelId];
-      }
-
-      return {
-        ...prev,
-        modelProgress: nextMap,
-      };
-    });
+    this.updateStandaloneModelSteps(modelId, validIds, done ? 'add' : 'remove');
   }
 
   clearModelProgress(modelId: string): void {
@@ -702,22 +693,15 @@ export class UserStateService implements OnDestroy {
     return this.getProjectModelEntry(projectId, entryId)?.completedStepIds ?? [];
   }
 
-  toggleProjectModelStepDone(projectId: string, entryId: string, stepId: string): void {
-    if (!projectId || !entryId || !stepId) {
-      return;
-    }
+  private updateProjectModelSteps(
+    projectId: string,
+    entryId: string,
+    stepIds: string[],
+    mode: 'toggle' | 'add' | 'remove'
+  ): void {
     this.updateProjectModelById(projectId, entryId, (entry, now) => {
-      const nextSet = new Set(entry.completedStepIds);
-      if (nextSet.has(stepId)) {
-        nextSet.delete(stepId);
-      } else {
-        nextSet.add(stepId);
-      }
-      const nextList = Array.from(nextSet).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
-      if (
-        nextList.length === entry.completedStepIds.length &&
-        nextList.every((id, idx) => id === entry.completedStepIds[idx])
-      ) {
+      const nextList = this.applyStepListChange(entry.completedStepIds, stepIds, mode);
+      if (!nextList) {
         return entry;
       }
       return {
@@ -726,6 +710,13 @@ export class UserStateService implements OnDestroy {
         updatedAt: now,
       };
     });
+  }
+
+  toggleProjectModelStepDone(projectId: string, entryId: string, stepId: string): void {
+    if (!projectId || !entryId || !stepId) {
+      return;
+    }
+    this.updateProjectModelSteps(projectId, entryId, [stepId], 'toggle');
   }
 
   setProjectModelStepsDone(
@@ -738,28 +729,7 @@ export class UserStateService implements OnDestroy {
     if (!projectId || !entryId || validIds.length === 0) {
       return;
     }
-    this.updateProjectModelById(projectId, entryId, (entry, now) => {
-      const nextSet = new Set(entry.completedStepIds);
-      for (const id of validIds) {
-        if (done) {
-          nextSet.add(id);
-        } else {
-          nextSet.delete(id);
-        }
-      }
-      const nextList = Array.from(nextSet).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
-      if (
-        nextList.length === entry.completedStepIds.length &&
-        nextList.every((id, idx) => id === entry.completedStepIds[idx])
-      ) {
-        return entry;
-      }
-      return {
-        ...entry,
-        completedStepIds: nextList,
-        updatedAt: now,
-      };
-    });
+    this.updateProjectModelSteps(projectId, entryId, validIds, done ? 'add' : 'remove');
   }
 
   clearProjectModelProgress(projectId: string, entryId: string): void {
@@ -1255,6 +1225,89 @@ export class UserStateService implements OnDestroy {
     return null;
   }
 
+  /**
+   * Computes remaining photo slots for a target section against live state,
+   * or returns `null` if the owning project/model entry was deleted mid-upload.
+   */
+  private getRemainingSectionSlots(
+    prev: UserAccountState,
+    targetType: UserPhotoTargetType,
+    targetId: string,
+    kind: UserPhotoKind,
+    resolvedProjectId: string | undefined
+  ): number | null {
+    const sectionLimit = this.getPhotoQuotaLimit(targetType, kind);
+    if (targetType === 'project' && resolvedProjectId) {
+      const proj = prev.projects.find((p) => p.id === resolvedProjectId);
+      if (!proj) {
+        return null;
+      }
+      const kindCount = proj.photos.filter((ph) => ph.kind === kind).length;
+      return Math.min(
+        Math.max(0, sectionLimit - kindCount),
+        Math.max(0, USER_LIMITS.MAX_PROJECT_PHOTOS_PER_PROJECT - proj.photos.length)
+      );
+    }
+    if (targetType === 'project_model' && resolvedProjectId) {
+      const proj = prev.projects.find((p) => p.id === resolvedProjectId);
+      const entry = proj?.models.find((m) => m.id === targetId);
+      if (!proj || !entry) {
+        return null;
+      }
+      const kindCount = entry.photos.filter((ph) => ph.kind === kind).length;
+      return Math.min(
+        Math.max(0, sectionLimit - kindCount),
+        Math.max(0, USER_LIMITS.MAX_PHOTOS_PER_PROJECT_MODEL - entry.photos.length)
+      );
+    }
+    const kindCount = prev.uploadedPhotos.filter(
+      (ph) => ph.targetType === targetType && ph.targetId === targetId && ph.kind === kind
+    ).length;
+    return Math.max(0, sectionLimit - kindCount);
+  }
+
+  private prependPhotosToTarget(
+    prev: UserAccountState,
+    targetType: UserPhotoTargetType,
+    targetId: string,
+    resolvedProjectId: string | undefined,
+    accepted: UserUploadedPhoto[]
+  ): UserAccountState {
+    const now = new Date().toISOString();
+    if (targetType === 'project' && resolvedProjectId) {
+      return {
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === resolvedProjectId
+            ? { ...p, photos: [...accepted, ...p.photos], updatedAt: now }
+            : p
+        ),
+      };
+    }
+    if (targetType === 'project_model' && resolvedProjectId) {
+      return {
+        ...prev,
+        projects: prev.projects.map((p) =>
+          p.id === resolvedProjectId
+            ? {
+                ...p,
+                updatedAt: now,
+                models: p.models.map((entry) =>
+                  entry.id === targetId
+                    ? { ...entry, photos: [...accepted, ...entry.photos], updatedAt: now }
+                    : entry
+                ),
+              }
+            : p
+        ),
+      };
+    }
+    return {
+      ...prev,
+      uploadedPhotos: [...accepted, ...prev.uploadedPhotos],
+    };
+  }
+
   private commitUploadedPhotos(params: {
     targetType: UserPhotoTargetType;
     targetId: string;
@@ -1264,15 +1317,8 @@ export class UserStateService implements OnDestroy {
     startAuthGen: number;
     startUid: string | null;
   }): { accepted: UserUploadedPhoto[]; rejected: UserUploadedPhoto[]; abortReason?: string } {
-    const {
-      targetType,
-      targetId,
-      kind,
-      resolvedProjectId,
-      uploaded,
-      startAuthGen,
-      startUid,
-    } = params;
+    const { targetType, targetId, kind, resolvedProjectId, uploaded, startAuthGen, startUid } =
+      params;
     const currentUid = this.currentUser()?.uid ?? null;
     if (startAuthGen !== this.authGeneration || currentUid !== startUid) {
       return {
@@ -1282,100 +1328,41 @@ export class UserStateService implements OnDestroy {
       };
     }
 
-    const sectionLimit = this.getPhotoQuotaLimit(targetType, kind);
     let accepted: UserUploadedPhoto[] = [];
     let rejected: UserUploadedPhoto[] = uploaded;
     let targetMissing = false;
-
-    const commitTarget = (prev: UserAccountState): UserAccountState => {
-      const totalAccountCount =
-        prev.uploadedPhotos.length +
-        prev.projects.reduce((sum, p) => sum + collectProjectPhotos(p).length, 0);
-      const remainingAccount = Math.max(0, USER_LIMITS.MAX_TOTAL_USER_PHOTOS - totalAccountCount);
-
-      let remainingSection = 0;
-      if (targetType === 'project' && resolvedProjectId) {
-        const proj = prev.projects.find((p) => p.id === resolvedProjectId);
-        if (!proj) {
-          targetMissing = true;
-          return prev;
-        }
-        const kindCount = proj.photos.filter((ph) => ph.kind === kind).length;
-        const remainingKind = Math.max(0, sectionLimit - kindCount);
-        const remainingContainer = Math.max(
-          0,
-          USER_LIMITS.MAX_PROJECT_PHOTOS_PER_PROJECT - proj.photos.length
-        );
-        remainingSection = Math.min(remainingKind, remainingContainer);
-      } else if (targetType === 'project_model' && resolvedProjectId) {
-        const proj = prev.projects.find((p) => p.id === resolvedProjectId);
-        const entry = proj?.models.find((m) => m.id === targetId);
-        if (!proj || !entry) {
-          targetMissing = true;
-          return prev;
-        }
-        const kindCount = entry.photos.filter((ph) => ph.kind === kind).length;
-        const remainingKind = Math.max(0, sectionLimit - kindCount);
-        const remainingContainer = Math.max(
-          0,
-          USER_LIMITS.MAX_PHOTOS_PER_PROJECT_MODEL - entry.photos.length
-        );
-        remainingSection = Math.min(remainingKind, remainingContainer);
-      } else {
-        const kindCount = prev.uploadedPhotos.filter(
-          (ph) => ph.targetType === targetType && ph.targetId === targetId && ph.kind === kind
-        ).length;
-        remainingSection = Math.max(0, sectionLimit - kindCount);
-      }
-
-      const allowedCount = Math.min(uploaded.length, remainingSection, remainingAccount);
-      accepted = uploaded.slice(0, allowedCount);
-      rejected = uploaded.slice(allowedCount);
-      if (accepted.length === 0) {
-        return prev;
-      }
-
-      const now = new Date().toISOString();
-      if (targetType === 'project' && resolvedProjectId) {
-        return {
-          ...prev,
-          projects: prev.projects.map((p) =>
-            p.id === resolvedProjectId
-              ? { ...p, photos: [...accepted, ...p.photos], updatedAt: now }
-              : p
-          ),
-        };
-      }
-      if (targetType === 'project_model' && resolvedProjectId) {
-        return {
-          ...prev,
-          projects: prev.projects.map((p) =>
-            p.id === resolvedProjectId
-              ? {
-                  ...p,
-                  updatedAt: now,
-                  models: p.models.map((entry) =>
-                    entry.id === targetId
-                      ? { ...entry, photos: [...accepted, ...entry.photos], updatedAt: now }
-                      : entry
-                  ),
-                }
-              : p
-          ),
-        };
-      }
-      return {
-        ...prev,
-        uploadedPhotos: [...accepted, ...prev.uploadedPhotos],
-      };
-    };
 
     const syncPlan: CloudSyncPlan =
       (targetType === 'project' || targetType === 'project_model') && resolvedProjectId
         ? { projectIds: [resolvedProjectId] }
         : { account: true };
 
-    this.commit(commitTarget, syncPlan);
+    this.commit((prev) => {
+      const remainingSection = this.getRemainingSectionSlots(
+        prev,
+        targetType,
+        targetId,
+        kind,
+        resolvedProjectId
+      );
+      if (remainingSection === null) {
+        targetMissing = true;
+        return prev;
+      }
+
+      const totalAccountCount =
+        prev.uploadedPhotos.length +
+        prev.projects.reduce((sum, p) => sum + collectProjectPhotos(p).length, 0);
+      const remainingAccount = Math.max(0, USER_LIMITS.MAX_TOTAL_USER_PHOTOS - totalAccountCount);
+      const allowedCount = Math.min(uploaded.length, remainingSection, remainingAccount);
+
+      accepted = uploaded.slice(0, allowedCount);
+      rejected = uploaded.slice(allowedCount);
+      if (accepted.length === 0) {
+        return prev;
+      }
+      return this.prependPhotosToTarget(prev, targetType, targetId, resolvedProjectId, accepted);
+    }, syncPlan);
 
     return {
       accepted,
@@ -1748,6 +1735,45 @@ export class UserStateService implements OnDestroy {
      ACCOUNT SNAPSHOT / BACKUP IMPORT & EXPORT
      ======================================================================== */
 
+  /** Merges two string-list record maps while rejecting unsafe keys and enforcing key/item caps. */
+  private mergeBoundedStringRecord(
+    baseRecord: Record<string, string[]> | undefined,
+    incomingRecord: Record<string, string[]> | undefined,
+    maxKeys: number,
+    maxPerKey: number
+  ): Record<string, string[]> {
+    const merged: Record<string, string[]> = {};
+    let keyCount = 0;
+
+    for (const [key, values] of Object.entries(baseRecord ?? {})) {
+      if (isSafeRecordKey(key)) {
+        merged[key] = values;
+        keyCount++;
+      }
+    }
+
+    for (const [key, incomingValues] of Object.entries(incomingRecord ?? {})) {
+      if (!isSafeRecordKey(key)) {
+        continue;
+      }
+      const hasKey = Object.hasOwn(merged, key);
+      if (!hasKey && keyCount >= maxKeys) {
+        break;
+      }
+      const combined = Array.from(
+        new Set([...(hasKey ? merged[key] : []), ...incomingValues])
+      ).slice(0, maxPerKey);
+      if (combined.length > 0) {
+        if (!hasKey) {
+          keyCount++;
+        }
+        merged[key] = combined;
+      }
+    }
+
+    return merged;
+  }
+
   importAccountPayload(
     rawPayload: Record<string, unknown>,
     mode: 'merge' | 'replace' = 'merge',
@@ -1805,59 +1831,18 @@ export class UserStateService implements OnDestroy {
           }
         }
 
-        const mergedProgress: Record<string, string[]> = {};
-        for (const [modelId, existingSteps] of Object.entries(base.modelProgress ?? {})) {
-          if (isSafeRecordKey(modelId)) {
-            mergedProgress[modelId] = existingSteps;
-          }
-        }
-        for (const [modelId, incomingSteps] of Object.entries(incoming.modelProgress ?? {})) {
-          if (!isSafeRecordKey(modelId)) {
-            continue;
-          }
-          const hasModel = Object.hasOwn(mergedProgress, modelId);
-          if (
-            !hasModel &&
-            Object.keys(mergedProgress).length >= USER_LIMITS.MAX_MODEL_PROGRESS_KEYS
-          ) {
-            break;
-          }
-          const combined = Array.from(
-            new Set([...(hasModel ? mergedProgress[modelId] : []), ...incomingSteps])
-          ).slice(0, USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS);
-          if (combined.length > 0) {
-            mergedProgress[modelId] = combined;
-          }
-        }
-
-        const mergedOverrides: Record<string, string[]> = {};
-        for (const [paintId, existingIds] of Object.entries(
-          base.customCompatibilityOverrides ?? {}
-        )) {
-          if (isSafeRecordKey(paintId)) {
-            mergedOverrides[paintId] = existingIds;
-          }
-        }
-        for (const [paintId, incomingIds] of Object.entries(
-          incoming.customCompatibilityOverrides ?? {}
-        )) {
-          if (!isSafeRecordKey(paintId)) {
-            continue;
-          }
-          const hasPaint = Object.hasOwn(mergedOverrides, paintId);
-          if (
-            !hasPaint &&
-            Object.keys(mergedOverrides).length >= USER_LIMITS.MAX_COMPATIBILITY_OVERRIDE_KEYS
-          ) {
-            break;
-          }
-          const combined = Array.from(
-            new Set([...(hasPaint ? mergedOverrides[paintId] : []), ...incomingIds])
-          ).slice(0, USER_LIMITS.MAX_COMPATIBILITY_OVERRIDES_PER_PAINT);
-          if (combined.length > 0) {
-            mergedOverrides[paintId] = combined;
-          }
-        }
+        const mergedProgress = this.mergeBoundedStringRecord(
+          base.modelProgress,
+          incoming.modelProgress,
+          USER_LIMITS.MAX_MODEL_PROGRESS_KEYS,
+          USER_LIMITS.MAX_STEPS_PER_MODEL_PROGRESS
+        );
+        const mergedOverrides = this.mergeBoundedStringRecord(
+          base.customCompatibilityOverrides,
+          incoming.customCompatibilityOverrides,
+          USER_LIMITS.MAX_COMPATIBILITY_OVERRIDE_KEYS,
+          USER_LIMITS.MAX_COMPATIBILITY_OVERRIDES_PER_PAINT
+        );
 
         const hasRawPreferences =
           Object.hasOwn(rawPayload, 'preferences') &&
@@ -2061,6 +2046,113 @@ export class UserStateService implements OnDestroy {
     );
   }
 
+  /** Clears local account state and cached media blobs (used on sign-out or account switch). */
+  private async resetLocalAccountState(): Promise<void> {
+    const fresh = createDefaultState();
+    this.state.set(fresh);
+    this.persistLocalState(fresh);
+    await this.media.clearAllLocalMedia();
+  }
+
+  /** Tracks an in-flight per-project Firestore write/delete so snapshot echoes don't clobber local edits. */
+  private async trackPendingProjectOp(
+    counterMap: Map<string, number>,
+    projectId: string,
+    work: () => Promise<void>
+  ): Promise<void> {
+    counterMap.set(projectId, (counterMap.get(projectId) ?? 0) + 1);
+    try {
+      await work();
+    } finally {
+      const remaining = (counterMap.get(projectId) ?? 1) - 1;
+      if (remaining > 0) {
+        counterMap.set(projectId, remaining);
+      } else {
+        counterMap.delete(projectId);
+      }
+    }
+  }
+
+  /** Attaches real-time Firestore listeners for the signed-in user's account doc and projects subcollection. */
+  private attachFirestoreListeners(
+    userDocRef: DocumentReference,
+    projectsColRef: CollectionReference,
+    authGen: number
+  ): void {
+    this.unsubscribeUserFirestore = this.subscribeDocSnapshot(
+      userDocRef,
+      (docSnap) => {
+        if (
+          authGen !== this.authGeneration ||
+          !docSnap.exists() ||
+          docSnap.metadata.hasPendingWrites ||
+          this.pendingAccountWrites > 0 ||
+          this.pendingBatchWrites > 0
+        ) {
+          return;
+        }
+        const remote = docSnap.data() as Partial<UserAccountState>;
+        if (remote.updatedAt && remote.updatedAt > this.state().updatedAt) {
+          const normalized = normalizeAccountState({
+            ...remote,
+            projects: this.state().projects,
+          });
+          this.state.set(normalized);
+          this.persistLocalState(normalized);
+        }
+      },
+      (err) => {
+        if (authGen !== this.authGeneration) {
+          return;
+        }
+        console.warn('Firestore user listener error:', err);
+        this.cloudSyncStatus.set(CloudSyncStatus.Error);
+      }
+    );
+
+    this.unsubscribeProjectsFirestore = this.subscribeQuerySnapshot(
+      projectsColRef,
+      (querySnap) => {
+        if (
+          authGen !== this.authGeneration ||
+          querySnap.metadata.hasPendingWrites ||
+          this.pendingBatchWrites > 0
+        ) {
+          return;
+        }
+        const remoteMap = new Map<string, UserProject>();
+        querySnap.forEach((docSnap) => {
+          if ((this.pendingProjectDeletes.get(docSnap.id) ?? 0) > 0) {
+            return;
+          }
+          const raw = docSnap.data() as Record<string, unknown>;
+          remoteMap.set(docSnap.id, normalizeIncomingProject({ ...raw, id: docSnap.id }));
+        });
+        // Preserve locally modified projects whose writes are still in flight.
+        for (const localProj of this.state().projects) {
+          if ((this.pendingProjectWrites.get(localProj.id) ?? 0) > 0) {
+            remoteMap.set(localProj.id, localProj);
+          }
+        }
+        const remoteProjects = Array.from(remoteMap.values());
+        remoteProjects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        const next: UserAccountState = {
+          ...this.state(),
+          projects: remoteProjects.slice(0, USER_LIMITS.MAX_PROJECTS),
+        };
+        this.state.set(next);
+        this.persistLocalState(next);
+      },
+      (err) => {
+        if (authGen !== this.authGeneration) {
+          return;
+        }
+        console.warn('Firestore projects listener error:', err);
+        this.cloudSyncStatus.set(CloudSyncStatus.Error);
+      }
+    );
+  }
+
   private async syncSignedInUser(
     fb: FirebaseHandles,
     user: User,
@@ -2071,11 +2163,9 @@ export class UserStateService implements OnDestroy {
     const projectsColRef = this.getProjectsColRef(fb.db, user.uid);
 
     try {
+      // Wipe previous user's local state before merging a different signed-in account.
       if (this.activeSyncedUid && this.activeSyncedUid !== user.uid) {
-        const fresh = createDefaultState();
-        this.state.set(fresh);
-        this.persistLocalState(fresh);
-        await this.media.clearAllLocalMedia();
+        await this.resetLocalAccountState();
         if (authGen !== this.authGeneration) {
           return;
         }
@@ -2121,78 +2211,7 @@ export class UserStateService implements OnDestroy {
         return;
       }
 
-      this.unsubscribeUserFirestore = this.subscribeDocSnapshot(
-        userDocRef,
-        (docSnap) => {
-          if (
-            authGen !== this.authGeneration ||
-            !docSnap.exists() ||
-            docSnap.metadata.hasPendingWrites ||
-            this.pendingAccountWrites > 0 ||
-            this.pendingBatchWrites > 0
-          ) {
-            return;
-          }
-          const remote = docSnap.data() as Partial<UserAccountState>;
-          if (remote.updatedAt && remote.updatedAt > this.state().updatedAt) {
-            const normalized = normalizeAccountState({
-              ...remote,
-              projects: this.state().projects,
-            });
-            this.state.set(normalized);
-            this.persistLocalState(normalized);
-          }
-        },
-        (err) => {
-          if (authGen !== this.authGeneration) {
-            return;
-          }
-          console.warn('Firestore user listener error:', err);
-          this.cloudSyncStatus.set(CloudSyncStatus.Error);
-        }
-      );
-
-      this.unsubscribeProjectsFirestore = this.subscribeQuerySnapshot(
-        projectsColRef,
-        (querySnap) => {
-          if (
-            authGen !== this.authGeneration ||
-            querySnap.metadata.hasPendingWrites ||
-            this.pendingBatchWrites > 0
-          ) {
-            return;
-          }
-          const remoteMap = new Map<string, UserProject>();
-          querySnap.forEach((docSnap) => {
-            if ((this.pendingProjectDeletes.get(docSnap.id) ?? 0) > 0) {
-              return;
-            }
-            const raw = docSnap.data() as Record<string, unknown>;
-            remoteMap.set(docSnap.id, normalizeIncomingProject({ ...raw, id: docSnap.id }));
-          });
-          for (const localProj of this.state().projects) {
-            if ((this.pendingProjectWrites.get(localProj.id) ?? 0) > 0) {
-              remoteMap.set(localProj.id, localProj);
-            }
-          }
-          const remoteProjects = Array.from(remoteMap.values());
-          remoteProjects.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-          const next: UserAccountState = {
-            ...this.state(),
-            projects: remoteProjects.slice(0, USER_LIMITS.MAX_PROJECTS),
-          };
-          this.state.set(next);
-          this.persistLocalState(next);
-        },
-        (err) => {
-          if (authGen !== this.authGeneration) {
-            return;
-          }
-          console.warn('Firestore projects listener error:', err);
-          this.cloudSyncStatus.set(CloudSyncStatus.Error);
-        }
-      );
-
+      this.attachFirestoreListeners(userDocRef, projectsColRef, authGen);
       this.cloudSyncStatus.set(CloudSyncStatus.Synced);
     } catch (err) {
       if (authGen !== this.authGeneration) {
@@ -2242,48 +2261,23 @@ export class UserStateService implements OnDestroy {
     }
   }
 
-  private async pushProjectToFirestore(project: UserProject): Promise<void> {
-    this.pendingProjectWrites.set(
-      project.id,
-      (this.pendingProjectWrites.get(project.id) ?? 0) + 1
+  private pushProjectToFirestore(project: UserProject): Promise<void> {
+    return this.trackPendingProjectOp(this.pendingProjectWrites, project.id, () =>
+      this.runFirestoreSync(`Failed to sync project ${project.id} to Firestore:`, (fb, uid) =>
+        this.writeDoc(
+          this.getProjectDocRef(fb.db, uid, project.id),
+          stripUndefinedDeep(project)
+        )
+      )
     );
-    try {
-      await this.runFirestoreSync(
-        `Failed to sync project ${project.id} to Firestore:`,
-        (fb, uid) =>
-          this.writeDoc(
-            this.getProjectDocRef(fb.db, uid, project.id),
-            stripUndefinedDeep(project)
-          )
-      );
-    } finally {
-      const remaining = (this.pendingProjectWrites.get(project.id) ?? 1) - 1;
-      if (remaining > 0) {
-        this.pendingProjectWrites.set(project.id, remaining);
-      } else {
-        this.pendingProjectWrites.delete(project.id);
-      }
-    }
   }
 
-  private async deleteProjectFromFirestore(projectId: string): Promise<void> {
-    this.pendingProjectDeletes.set(
-      projectId,
-      (this.pendingProjectDeletes.get(projectId) ?? 0) + 1
+  private deleteProjectFromFirestore(projectId: string): Promise<void> {
+    return this.trackPendingProjectOp(this.pendingProjectDeletes, projectId, () =>
+      this.runFirestoreSync(`Failed to delete project ${projectId} from Firestore:`, (fb, uid) =>
+        this.removeDoc(this.getProjectDocRef(fb.db, uid, projectId))
+      )
     );
-    try {
-      await this.runFirestoreSync(
-        `Failed to delete project ${projectId} from Firestore:`,
-        (fb, uid) => this.removeDoc(this.getProjectDocRef(fb.db, uid, projectId))
-      );
-    } finally {
-      const remaining = (this.pendingProjectDeletes.get(projectId) ?? 1) - 1;
-      if (remaining > 0) {
-        this.pendingProjectDeletes.set(projectId, remaining);
-      } else {
-        this.pendingProjectDeletes.delete(projectId);
-      }
-    }
   }
 
   private async pushAllToFirestore(
@@ -2356,10 +2350,7 @@ export class UserStateService implements OnDestroy {
     this.activeSyncedUid = null;
     this.currentUser.set(null);
     this.cloudSyncStatus.set(CloudSyncStatus.LocalOnly);
-    const fresh = createDefaultState();
-    this.state.set(fresh);
-    this.persistLocalState(fresh);
-    await this.media.clearAllLocalMedia();
+    await this.resetLocalAccountState();
     if (this.authGeneration !== signOutGen && this.currentUser() !== null) {
       return;
     }
