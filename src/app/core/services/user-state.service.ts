@@ -67,6 +67,12 @@ import {
 const STORAGE_KEY = 'whc_user_state_v1';
 const DEFAULT_PROJECT_THUMBNAIL = 'assets/images/games/d8d81a80-7bf7-4fd3-8630-059a722a8bd7.png';
 
+/**
+ * Controls which Firestore documents are pushed after a local `commit()`:
+ * - `'none'`: local-only mutation (e.g., applying remote snapshot or pre-batch merge)
+ * - `'all'`: atomic `writeBatch` of the account doc + all projects + removed project deletes
+ * - granular object: push only the account doc and/or specific touched/deleted project IDs
+ */
 type CloudSyncPlan =
   | 'none'
   | 'all'
@@ -81,6 +87,15 @@ type PhotoOwnerLocation =
   | { scope: 'project'; projectId: string }
   | { scope: 'project_model'; projectId: string; entryId: string };
 
+/**
+ * Root store for user inventory, wishlist, painting progress, projects, photos, custom paints,
+ * and optional Firebase Auth / Firestore cloud sync.
+ *
+ * Persistence model:
+ * - Always persisted locally to `localStorage` under `whc_user_state_v1`.
+ * - When signed in, non-project account state syncs to `/users/{uid}` and each project
+ *   syncs as its own document at `/users/{uid}/projects/{projectId}`.
+ */
 @Injectable({
   providedIn: 'root',
 })
@@ -125,8 +140,11 @@ export class UserStateService implements OnDestroy {
   private unsubscribeProjectsFirestore: (() => void) | null = null;
   private unsubscribeAuth: (() => void) | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Monotonic counter bumped on every auth state change / sign-out to cancel stale async syncs. */
   private authGeneration = 0;
+  /** Tracks which Firebase UID owns the current local state so account switches reset cleanly. */
   private activeSyncedUid: string | null = null;
+  /** In-flight write counters used to ignore stale Firestore `onSnapshot` echoes during local writes. */
   private pendingAccountWrites = 0;
   private pendingBatchWrites = 0;
   private readonly pendingProjectWrites = new Map<string, number>();
@@ -183,6 +201,13 @@ export class UserStateService implements OnDestroy {
     }, 3500);
   }
 
+  /**
+   * Applies an immutable state transition, persists to `localStorage`, and triggers Firestore sync
+   * according to `syncPlan`.
+   *
+   * Returning `prev` unchanged from `updater` short-circuits all writes (no signal update,
+   * no `localStorage` write, and no Firestore push).
+   */
   private commit(
     updater: (prev: UserAccountState) => UserAccountState,
     syncPlan: CloudSyncPlan = { account: true }
@@ -193,6 +218,7 @@ export class UserStateService implements OnDestroy {
     if (next === prev) {
       return;
     }
+    // Clone rather than mutating `next` in place so callers cannot observe mutated prior snapshots.
     const committed: UserAccountState = {
       ...next,
       schemaVersion: CURRENT_SCHEMA_VERSION,
@@ -1308,6 +1334,11 @@ export class UserStateService implements OnDestroy {
     };
   }
 
+  /**
+   * Atomically commits uploaded photos against live session & quota state after async validation
+   * and blob uploads finish. Returns any `rejected` photos (due to session change, deleted target,
+   * or concurrent quota exhaustion) so `uploadPhotos()` can clean up their blobs.
+   */
   private commitUploadedPhotos(params: {
     targetType: UserPhotoTargetType;
     targetId: string;
@@ -1774,6 +1805,13 @@ export class UserStateService implements OnDestroy {
     return merged;
   }
 
+  /**
+   * Merges or replaces account state from a remote Firestore payload, My Warhammer import,
+   * or JSON backup file while enforcing `USER_LIMITS` caps and Firestore rule invariants:
+   * - Preserves existing `project.createdAt` on updates (`firestore.rules` treats `createdAt` as immutable).
+   * - Preserves `customCompatibilityOverrides` and `preferences` (only overlaying `preferences`
+   *   when explicitly present in `rawPayload` so partial merges don't overwrite user settings with defaults).
+   */
   importAccountPayload(
     rawPayload: Record<string, unknown>,
     mode: 'merge' | 'replace' = 'merge',
@@ -1897,6 +1935,7 @@ export class UserStateService implements OnDestroy {
     a.href = url;
     a.download = `model_painter_backup_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
+    // Defer revocation so Safari/Firefox finish initiating the download before the blob URL disappears.
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     this.showToast('Exported JSON backup');
   }
@@ -1915,6 +1954,7 @@ export class UserStateService implements OnDestroy {
      Project docs: `/users/{uid}/projects/{projectId}`
      ======================================================================== */
 
+  // Protected Firebase SDK seam methods allow unit tests to stub Auth/Firestore without live calls.
   protected getFbHandles(): FirebaseHandles | null {
     return getFirebaseHandles();
   }
@@ -1997,6 +2037,10 @@ export class UserStateService implements OnDestroy {
     }
   }
 
+  /**
+   * Subscribes to Firebase Auth state changes (unsubscribing any prior listener first).
+   * Bumps `authGeneration` on every transition so in-flight syncs for a previous session abort cleanly.
+   */
   initAuthListener(): void {
     if (this.unsubscribeAuth) {
       this.unsubscribeAuth();
@@ -2336,6 +2380,11 @@ export class UserStateService implements OnDestroy {
     }
   }
 
+  /**
+   * Signs out of Firebase Auth and wipes local state/media so a subsequent sign-in by another
+   * account cannot inherit the previous user's local data or cross-user `storagePath` references.
+   * Re-checks `authGeneration` after each `await` to avoid clobbering a concurrent re-login.
+   */
   async signOutCloud(): Promise<void> {
     const fb = this.getFbHandles();
     if (!fb) {
