@@ -400,8 +400,28 @@ export class UserMediaService {
   }
 
   /**
-   * Uploads a validated photo blob to Firebase Cloud Storage under a path matching `storage.rules`:
+   * Builds a Firebase Cloud Storage object path matching `storage.rules`:
    * `users/{uid}/{showcase|private_references}/{targetType}/{safeTargetId}/{safePhotoId}.{ext}`.
+   */
+  buildStoragePath(
+    photo: Pick<UserUploadedPhoto, 'id' | 'targetType' | 'targetId' | 'kind' | 'mimeType'>,
+    uid: string
+  ): string {
+    const folder = photo.kind === 'reference' ? 'private_references' : 'showcase';
+    const ext =
+      photo.mimeType === 'image/png'
+        ? 'png'
+        : photo.mimeType === 'image/webp'
+          ? 'webp'
+          : 'jpg';
+    // Sanitize path segments to stay within `storage.rules` length and character constraints.
+    const safeTargetId = photo.targetId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'item';
+    const safePhotoId = photo.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110) || 'photo';
+    return `users/${uid}/${folder}/${photo.targetType}/${safeTargetId}/${safePhotoId}.${ext}`;
+  }
+
+  /**
+   * Uploads a validated photo blob to Firebase Cloud Storage.
    * Returns `undefined` on failure so callers can keep the photo in local IndexedDB offline.
    */
   async uploadToCloudStorage(
@@ -413,17 +433,7 @@ export class UserMediaService {
     if (!fb) {
       return undefined;
     }
-    const folder = photo.kind === 'reference' ? 'private_references' : 'showcase';
-    const ext =
-      photo.mimeType === 'image/png'
-        ? 'png'
-        : photo.mimeType === 'image/webp'
-        ? 'webp'
-        : 'jpg';
-    // Sanitize path segments to stay within `storage.rules` length and character constraints.
-    const safeTargetId = photo.targetId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100) || 'item';
-    const safePhotoId = photo.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 110) || 'photo';
-    const storagePath = `users/${uid}/${folder}/${photo.targetType}/${safeTargetId}/${safePhotoId}.${ext}`;
+    const storagePath = this.buildStoragePath(photo, uid);
     try {
       await this.uploadStorageBytes(storagePath, blob, photo);
       return storagePath;
